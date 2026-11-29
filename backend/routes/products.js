@@ -31,6 +31,63 @@ router.get('/version', async (req, res) => {
 });
 
 /* ─────────────────────────────────────────────────
+   POST /api/products/check-keys
+   Body: { keys: string[], excludeId?: number|string|null }
+   Revisa si alguna de las claves (principal o adicional) ya existe
+   en OTRO producto del mismo negocio. Compara sku y product_keys.
+   Respuesta: { conflicts: [{ key, productId, productName }] }
+───────────────────────────────────────────────── */
+router.post('/check-keys', async (req, res) => {
+    const { tenantId } = req.user;
+    res.set('Cache-Control', 'no-store');
+
+    const rawKeys   = Array.isArray(req.body?.keys) ? req.body.keys : [];
+    const excludeId = req.body?.excludeId != null ? String(req.body.excludeId) : null;
+
+    const keys = [...new Set(
+        rawKeys
+            .filter(k => typeof k === 'string')
+            .map(k => k.trim())
+            .filter(Boolean)
+    )].slice(0, 50);
+
+    if (keys.length === 0) {
+        return res.json({ conflicts: [] });
+    }
+
+    try {
+        const result = await query(
+            `SELECT p.id AS product_id, p.name AS product_name, p.sku AS key_value
+               FROM products p
+              WHERE p.tenant_id = $1
+                AND p.sku = ANY($2::text[])
+                AND ($3::text IS NULL OR p.id::text <> $3)
+
+             UNION ALL
+
+             SELECT p.id AS product_id, p.name AS product_name, pk.key_value AS key_value
+               FROM product_keys pk
+               JOIN products p ON p.id = pk.product_id
+              WHERE p.tenant_id = $1
+                AND pk.key_value = ANY($2::text[])
+                AND ($3::text IS NULL OR p.id::text <> $3)`,
+            [tenantId, keys, excludeId]
+        );
+
+        const conflicts = result.rows.map(r => ({
+            key:         r.key_value,
+            productId:   r.product_id,
+            productName: r.product_name,
+        }));
+
+        return res.json({ conflicts });
+    } catch (err) {
+        console.error('Error en /products/check-keys:', err);
+        return res.status(500).json({ error: 'Error al validar las claves.' });
+    }
+});
+
+/* ─────────────────────────────────────────────────
    GET /api/products
    Devuelve productos + imágenes + claves adicionales
 ───────────────────────────────────────────────── */

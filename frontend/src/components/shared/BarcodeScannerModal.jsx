@@ -15,8 +15,9 @@ import { isCapacitor } from '../../services/runtimeEnv';
  *
  * Props:
  *   isOpen      boolean          controla visibilidad
- *   onClose     () => void       cierre manual (el escáner NO se cierra solo al detectar)
- *   onDetected  (code) => void   llamado cada vez que se detecta un código
+ *   onClose     () => void       cierre del escáner. Se llama también automáticamente
+ *                                justo después de detectar un código.
+ *   onDetected  (code) => void   llamado UNA vez al detectar un código (luego se cierra)
  *   title       string           título del modal  (default: 'Escanear código')
  *
  * Para migrar a otro plugin nativo en el futuro, solo cambia las funciones
@@ -101,34 +102,31 @@ export default function BarcodeScannerModal({
 
   const videoRef    = useRef(null);   // solo web
   const controlsRef = useRef(null);   // ZXing controls (web) | BarcodeScanner (capacitor)
-  const cooldownRef = useRef(false);
-  const toastTimerRef = useRef(null);
+  const cooldownRef = useRef(false);  // evita doble disparo antes de que el modal se cierre
 
-  const [lastCode,    setLastCode]    = useState('');
-  const [scanCount,   setScanCount]   = useState(0);
-  const [cameraErr,   setCameraErr]   = useState('');
-  const [starting,    setStarting]    = useState(false);
-  const [toastVisible, setToastVisible] = useState(false);
+  /* Los callbacks del padre se guardan en refs: así el efecto principal NO se
+     reinicia (ni se reinicia la cámara) cada vez que el padre vuelve a renderizar. */
+  const onDetectedRef = useRef(onDetected);
+  const onCloseRef    = useRef(onClose);
+  onDetectedRef.current = onDetected;
+  onCloseRef.current    = onClose;
 
-  /* ── Toast azul "Código leído con éxito" ────────────────────────────────── */
-  const showToast = useCallback(() => {
-    setToastVisible(true);
-    if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
-    toastTimerRef.current = setTimeout(() => setToastVisible(false), 1800);
-  }, []);
+  const [cameraErr, setCameraErr] = useState('');
+  const [starting,  setStarting]  = useState(false);
 
-  /* ── Callback de resultado (compartido) ─────────────────────────────────── */
+  /* ── Callback de resultado (compartido) ─────────────────────────────────
+     Al detectar un código: entrega el valor y cierra el escáner automáticamente.
+     El cooldown queda activo hasta que el modal se vuelva a abrir.
+  ───────────────────────────────────────────────────────────────────────── */
   const handleResult = useCallback((code) => {
     if (cooldownRef.current) return;
     cooldownRef.current = true;
-    setTimeout(() => { cooldownRef.current = false; }, 1500);
 
-    setLastCode(code);
-    setScanCount(n => n + 1);
-    onDetected(code);
-    showToast();
     if (navigator.vibrate) navigator.vibrate([70]);
-  }, [onDetected, showToast]);
+
+    onDetectedRef.current?.(code);
+    onCloseRef.current?.();
+  }, []);
 
   /* ══════════════════════════════════════════════════════════════════════════
      PATH WEB — ZXing vía getUserMedia
@@ -201,10 +199,8 @@ export default function BarcodeScannerModal({
 
       if (cancelled.value) return;
 
-      /* 2 ── Forzar transparencia en TODA la cadena de ancestros ─────────
-         Esto es lo que faltaba: antes solo se ponía transparente html/body,
-         pero el div#root (u otro wrapper con bg sólido de Tailwind) seguía
-         tapando la cámara nativa. Ver injectTransparencyStyles() arriba.
+      /* 2 ── Forzar transparencia en TODO el documento ───────────────────
+         Ver injectTransparencyStyles() arriba.
       ───────────────────────────────────────────────────────────────────── */
       injectTransparencyStyles();
 
@@ -244,10 +240,7 @@ export default function BarcodeScannerModal({
   useEffect(() => {
     if (!isOpen) return;
 
-    setLastCode('');
-    setScanCount(0);
     setCameraErr('');
-    setToastVisible(false);
     cooldownRef.current = false;
 
     const cancelled = { value: false };
@@ -260,7 +253,6 @@ export default function BarcodeScannerModal({
 
     return () => {
       cancelled.value = true;
-      if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
       if (isCapacitorEnv) {
         stopCapacitorScan();
       } else {
@@ -289,21 +281,6 @@ export default function BarcodeScannerModal({
           box-shadow: 0 0 8px 2px rgba(74, 222, 128, 0.6);
           animation: numaScanLine 2s ease-in-out infinite;
         }
-
-        @keyframes numaToastIn {
-          from { opacity: 0; transform: translate(-50%, -12px); }
-          to   { opacity: 1; transform: translate(-50%, 0); }
-        }
-        @keyframes numaToastOut {
-          from { opacity: 1; transform: translate(-50%, 0); }
-          to   { opacity: 0; transform: translate(-50%, -12px); }
-        }
-        .numa-toast-enter {
-          animation: numaToastIn 0.25s ease-out forwards;
-        }
-        .numa-toast-exit {
-          animation: numaToastOut 0.25s ease-in forwards;
-        }
       `}</style>
 
       {/*
@@ -319,21 +296,6 @@ export default function BarcodeScannerModal({
           backgroundColor: isCapacitorEnv ? 'transparent' : 'black',
         }}
       >
-
-        {/* ── Toast "Código leído con éxito" ──────────────────────────────── */}
-        {toastVisible && (
-          <div
-            className={`absolute top-20 left-1/2 z-[400] ${toastVisible ? 'numa-toast-enter' : 'numa-toast-exit'}`}
-            style={{ transform: 'translateX(-50%)' }}
-          >
-            <div className="flex items-center gap-2 bg-blue-600 text-white px-5 py-2.5 rounded-full shadow-lg shadow-black/30">
-              <span className="material-symbols-outlined text-[18px]">check_circle</span>
-              <span className="text-[13px] font-semibold whitespace-nowrap">
-                Código leído con éxito
-              </span>
-            </div>
-          </div>
-        )}
 
         {/* ── Header ──────────────────────────────────────────────────────── */}
         <div
@@ -411,43 +373,19 @@ export default function BarcodeScannerModal({
 
         </div>
 
-        {/* ── Footer: último código escaneado ─────────────────────────────── */}
+        {/* ── Footer: indicaciones ────────────────────────────────────────── */}
         <div
           className="px-5 py-5 shrink-0 min-h-[100px] flex flex-col justify-center gap-2"
           style={{ background: 'linear-gradient(to top, rgba(0,0,0,0.88) 0%, transparent 100%)' }}
         >
-          {lastCode ? (
-            <>
-              <div className="flex items-center gap-1.5 mb-0.5">
-                <div className="w-2 h-2 rounded-full bg-green-400 animate-pulse" />
-                <span className="text-[10px] text-white/50 uppercase tracking-widest">
-                  Detectado · {scanCount} {scanCount === 1 ? 'lectura' : 'lecturas'}
-                </span>
-              </div>
-
-              <div className="bg-white/10 backdrop-blur-sm rounded-xl px-4 py-3 flex items-center gap-3">
-                <span className="material-symbols-outlined text-green-400 text-[20px] shrink-0">
-                  check_circle
-                </span>
-                <span className="text-white font-mono text-[15px] flex-1 truncate">
-                  {lastCode}
-                </span>
-              </div>
-
-              <p className="text-[11px] text-white/35 text-center">
-                Apunta a otro código o cierra el escáner
-              </p>
-            </>
-          ) : (
-            <div className="text-center">
-              <p className="text-white/55 text-[13px]">
-                Apunta la cámara al código de barras
-              </p>
-              <p className="text-white/30 text-[11px] mt-1">
-                EAN‑13 · UPC · QR · Code128 · y más
-              </p>
-            </div>
-          )}
+          <div className="text-center">
+            <p className="text-white/55 text-[13px]">
+              Apunta la cámara al código de barras
+            </p>
+            <p className="text-white/30 text-[11px] mt-1">
+              EAN‑13 · UPC · QR · Code128 · y más
+            </p>
+          </div>
         </div>
 
       </div>

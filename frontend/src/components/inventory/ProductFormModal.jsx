@@ -1,7 +1,7 @@
 import { useState, useEffect, useRef } from 'react';
 import CategoryManagerModal from './CategoryManagerModal';
 import BarcodeScannerModal  from '../shared/BarcodeScannerModal';
-import { categoryService }  from '../../services/api';
+import { categoryService, inventoryService } from '../../services/api';
 
 const UNITS = [
     { value: 'Pza',      label: 'Pieza (Pza)' },
@@ -10,6 +10,8 @@ const UNITS = [
     { value: 'm',        label: 'Metro (m)' },
     { value: 'servicio', label: 'Servicio' },
 ];
+
+const norm = (k) => (k || '').trim();
 
 export default function ProductFormModal({ isOpen, onClose, onSave, product, categories: categoriesProp }) {
     const [formData, setFormData] = useState({
@@ -48,6 +50,11 @@ export default function ProductFormModal({ isOpen, onClose, onSave, product, cat
     const fileInputRef   = useRef(null); // galería
     const cameraInputRef = useRef(null); // cámara (mobile)
 
+    // ── Validación de claves duplicadas (contra otros productos) ─────────────
+    // dbConflicts: { [clave]: nombreDelProductoQueYaLaTiene }
+    const [dbConflicts, setDbConflicts] = useState({});
+    const [checkingKeys, setCheckingKeys] = useState(false);
+
     // ── Escáner de códigos de barras ──────────────────────────────────────────
     // scannerTarget: 'primary' | { type: 'additional', index: number } | null
     const [scannerOpen,   setScannerOpen]   = useState(false);
@@ -63,8 +70,9 @@ export default function ProductFormModal({ isOpen, onClose, onSave, product, cat
     };
 
     /**
-     * Callback cuando ZXing detecta un código.
-     * Rellena el campo activo y deja el modal abierto para seguir escaneando.
+     * Callback cuando se detecta un código.
+     * Rellena el campo activo. El escáner se cierra solo (lo hace BarcodeScannerModal)
+     * para que el usuario continúe con el registro.
      */
     const handleScanDetected = (code) => {
         if (scannerTarget === 'primary') {
@@ -77,7 +85,6 @@ export default function ProductFormModal({ isOpen, onClose, onSave, product, cat
                 return { ...prev, additionalKeys: keys };
             });
         }
-        // No se cierra — el usuario cierra manualmente
     };
     // ─────────────────────────────────────────────────────────────────────────
 
@@ -134,7 +141,48 @@ export default function ProductFormModal({ isOpen, onClose, onSave, product, cat
         setSaving(false);
         setCatDropOpen(false);
         setCatSearch('');
+        setDbConflicts({});
+        setCheckingKeys(false);
     }, [product, isOpen]);
+
+    // Validación en vivo de claves contra otros productos (con debounce).
+    // Se dispara al escribir a mano y al escanear (ambos cambian formData).
+    useEffect(() => {
+        if (!isOpen) return;
+
+        const keys = [...new Set(
+            [formData.primaryKey, ...formData.additionalKeys].map(norm).filter(Boolean)
+        )];
+
+        if (keys.length === 0) {
+            setDbConflicts({});
+            setCheckingKeys(false);
+            return;
+        }
+
+        let cancelled = false;
+        setCheckingKeys(true);
+
+        const timer = setTimeout(async () => {
+            try {
+                const { conflicts = [] } = await inventoryService.checkKeys(keys, product?.id ?? null);
+                if (cancelled) return;
+                const map = {};
+                conflicts.forEach(c => { if (!map[c.key]) map[c.key] = c.productName; });
+                setDbConflicts(map);
+            } catch (err) {
+                // Si falla la consulta no marcamos nada; el guardado vuelve a validar.
+                console.error('Error validando claves:', err);
+            } finally {
+                if (!cancelled) setCheckingKeys(false);
+            }
+        }, 350);
+
+        return () => {
+            cancelled = true;
+            clearTimeout(timer);
+        };
+    }, [isOpen, formData.primaryKey, formData.additionalKeys, product]);
 
     if (!isOpen) return null;
 
@@ -177,6 +225,25 @@ export default function ProductFormModal({ isOpen, onClose, onSave, product, cat
         setCatSearch('');
     };
 
+    // ── Errores de claves ────────────────────────────────────────────────────
+    // Claves repetidas dentro del propio formulario
+    const keyCounts = {};
+    [formData.primaryKey, ...formData.additionalKeys].map(norm).filter(Boolean).forEach(k => {
+        keyCounts[k] = (keyCounts[k] || 0) + 1;
+    });
+
+    const getKeyError = (value) => {
+        const k = norm(value);
+        if (!k) return null;
+        if (keyCounts[k] > 1) return 'Esta clave está repetida en este producto.';
+        if (dbConflicts[k])   return `Ya registrada en "${dbConflicts[k]}".`;
+        return null;
+    };
+
+    const primaryKeyError = getKeyError(formData.primaryKey);
+    const hasKeyErrors =
+        !!primaryKeyError || formData.additionalKeys.some(k => !!getKeyError(k));
+
     const handleSubmit = async () => {
         setError('');
 
@@ -188,9 +255,35 @@ export default function ProductFormModal({ isOpen, onClose, onSave, product, cat
         if (!product && (formData.stock === '' || isNaN(formData.stock) || Number(formData.stock) < 0)) {
             setError('Ingresa un inventario inicial válido.'); return;
         }
+        if (hasKeyErrors) {
+            setError('Corrige las claves duplicadas antes de guardar.'); return;
+        }
 
         setSaving(true);
         try {
+            // Validación final contra el servidor (por si algo cambió desde la última revisión)
+            const keysToCheck = [...new Set(
+                [formData.primaryKey, ...formData.additionalKeys].map(norm).filter(Boolean)
+            )];
+            let conflicts = [];
+            try {
+                const res = await inventoryService.checkKeys(keysToCheck, product?.id ?? null);
+                conflicts = res.conflicts || [];
+            } catch (err) {
+                console.error(err);
+                setError('No se pudieron validar las claves. Intenta de nuevo.');
+                setSaving(false);
+                return;
+            }
+            if (conflicts.length > 0) {
+                const map = {};
+                conflicts.forEach(c => { if (!map[c.key]) map[c.key] = c.productName; });
+                setDbConflicts(map);
+                setError('Hay claves ya registradas en otros productos. Corrígelas para guardar.');
+                setSaving(false);
+                return;
+            }
+
             const newFiles     = formData.images.filter(img => img.file);
             const existingUrls = formData.images.filter(img => !img.file).map(img => img.url);
 
@@ -237,6 +330,11 @@ export default function ProductFormModal({ isOpen, onClose, onSave, product, cat
         }
     };
 
+    const inputBase =
+        'bg-surface-container-low border rounded-lg text-[14px] focus:outline-none focus:ring-2 transition-all w-full';
+    const inputOk  = 'border-outline-variant focus:ring-secondary';
+    const inputBad = 'border-error focus:ring-error';
+
     return (
         <>
             <div className="fixed inset-0 bg-black/50 flex items-center justify-center z-[100] backdrop-blur-sm p-4">
@@ -272,10 +370,10 @@ export default function ProductFormModal({ isOpen, onClose, onSave, product, cat
                             {/* ── Claves ─────────────────────────────────────────────────────── */}
                             <section className="flex flex-col gap-3">
                                 <SectionLabel icon="key" label="Claves" />
-                                <div className="flex flex-wrap items-end gap-3">
+                                <div className="flex flex-wrap items-start gap-3">
 
                                     {/* Clave principal */}
-                                    <div className="flex flex-col gap-1.5 min-w-[160px]">
+                                    <div className="flex flex-col gap-1.5 min-w-[160px] max-w-[240px]">
                                         <label className="text-[12px] font-semibold text-on-surface flex items-center gap-1">
                                             Principal <span className="text-error text-[14px] leading-none">*</span>
                                         </label>
@@ -286,7 +384,7 @@ export default function ProductFormModal({ isOpen, onClose, onSave, product, cat
                                                 onChange={handleChange}
                                                 autoFocus
                                                 /* pr-10 en móvil para el botón del escáner; sm:pr-3 en desktop */
-                                                className="px-3 py-[9px] pr-10 sm:pr-3 bg-surface-container-low border border-outline-variant rounded-lg text-[14px] focus:outline-none focus:ring-2 focus:ring-secondary transition-all w-full"
+                                                className={`px-3 py-[9px] pr-10 sm:pr-3 ${inputBase} ${primaryKeyError ? inputBad : inputOk}`}
                                                 placeholder="SKU / Código"
                                             />
                                             {/* Botón escáner — solo en móvil */}
@@ -301,51 +399,63 @@ export default function ProductFormModal({ isOpen, onClose, onSave, product, cat
                                                 </span>
                                             </button>
                                         </div>
+                                        <KeyError message={primaryKeyError} />
                                     </div>
 
                                     {/* Claves adicionales */}
-                                    {formData.additionalKeys.map((key, i) => (
-                                        <div key={i} className="flex flex-col gap-1.5 min-w-[130px]">
-                                            <label className="text-[12px] font-medium text-on-surface-variant">
-                                                Clave {i + 2}
-                                            </label>
-                                            <div className="relative">
-                                                <input
-                                                    value={key}
-                                                    onChange={e => handleKeyChange(i, e.target.value)}
-                                                    /* En móvil: espacio para escáner + cerrar (pr-16); en desktop: solo cerrar (pr-8) */
-                                                    className="pl-3 pr-16 sm:pr-8 py-[9px] bg-surface-container-low border border-outline-variant rounded-lg text-[14px] focus:outline-none focus:ring-2 focus:ring-secondary transition-all w-full"
-                                                    placeholder="Código"
-                                                />
-                                                {/* Botón escáner — solo en móvil */}
-                                                <button
-                                                    type="button"
-                                                    title="Escanear código"
-                                                    onClick={() => openScanner({ type: 'additional', index: i })}
-                                                    className="sm:hidden absolute right-8 top-1/2 -translate-y-1/2 text-secondary hover:text-secondary/70 active:scale-90 transition-all"
-                                                >
-                                                    <span className="material-symbols-outlined text-[18px]">
-                                                        qr_code_scanner
-                                                    </span>
-                                                </button>
-                                                {/* Botón eliminar clave */}
-                                                <button
-                                                    type="button"
-                                                    onClick={() => handleRemoveKey(i)}
-                                                    className="absolute right-2 top-1/2 -translate-y-1/2 text-outline hover:text-error transition-colors"
-                                                >
-                                                    <span className="material-symbols-outlined text-[15px]">close</span>
-                                                </button>
+                                    {formData.additionalKeys.map((key, i) => {
+                                        const keyError = getKeyError(key);
+                                        return (
+                                            <div key={i} className="flex flex-col gap-1.5 min-w-[130px] max-w-[240px]">
+                                                <label className="text-[12px] font-medium text-on-surface-variant">
+                                                    Clave {i + 2}
+                                                </label>
+                                                <div className="relative">
+                                                    <input
+                                                        value={key}
+                                                        onChange={e => handleKeyChange(i, e.target.value)}
+                                                        /* En móvil: espacio para escáner + cerrar (pr-16); en desktop: solo cerrar (pr-8) */
+                                                        className={`pl-3 pr-16 sm:pr-8 py-[9px] ${inputBase} ${keyError ? inputBad : inputOk}`}
+                                                        placeholder="Código"
+                                                    />
+                                                    {/* Botón escáner — solo en móvil */}
+                                                    <button
+                                                        type="button"
+                                                        title="Escanear código"
+                                                        onClick={() => openScanner({ type: 'additional', index: i })}
+                                                        className="sm:hidden absolute right-8 top-1/2 -translate-y-1/2 text-secondary hover:text-secondary/70 active:scale-90 transition-all"
+                                                    >
+                                                        <span className="material-symbols-outlined text-[18px]">
+                                                            qr_code_scanner
+                                                        </span>
+                                                    </button>
+                                                    {/* Botón eliminar clave */}
+                                                    <button
+                                                        type="button"
+                                                        onClick={() => handleRemoveKey(i)}
+                                                        className="absolute right-2 top-1/2 -translate-y-1/2 text-outline hover:text-error transition-colors"
+                                                    >
+                                                        <span className="material-symbols-outlined text-[15px]">close</span>
+                                                    </button>
+                                                </div>
+                                                <KeyError message={keyError} />
                                             </div>
-                                        </div>
-                                    ))}
+                                        );
+                                    })}
 
                                     <button type="button" onClick={handleAddKey}
-                                        className="h-[38px] px-3.5 flex items-center gap-1.5 text-secondary border border-dashed border-secondary/50 rounded-lg hover:bg-secondary/8 hover:border-secondary transition-all text-[13px] font-medium shrink-0">
+                                        className="mt-[22px] h-[38px] px-3.5 flex items-center gap-1.5 text-secondary border border-dashed border-secondary/50 rounded-lg hover:bg-secondary/8 hover:border-secondary transition-all text-[13px] font-medium shrink-0">
                                         <span className="material-symbols-outlined text-[16px]">add</span>
                                         Agregar clave
                                     </button>
                                 </div>
+
+                                {checkingKeys && !hasKeyErrors && (
+                                    <p className="text-[11px] text-on-surface-variant/60 flex items-center gap-1.5">
+                                        <span className="material-symbols-outlined text-[13px] animate-spin">progress_activity</span>
+                                        Verificando claves…
+                                    </p>
+                                )}
                             </section>
 
                             {/* ── Nombre ─────────────────────────────────────────────────────── */}
@@ -652,7 +762,8 @@ export default function ProductFormModal({ isOpen, onClose, onSave, product, cat
                             className="px-5 py-2 text-secondary font-medium text-[14px] hover:bg-secondary/10 rounded-lg transition-colors disabled:opacity-40">
                             Cancelar
                         </button>
-                        <button type="button" onClick={handleSubmit} disabled={saving}
+                        <button type="button" onClick={handleSubmit} disabled={saving || hasKeyErrors}
+                            title={hasKeyErrors ? 'Corrige las claves duplicadas para poder guardar' : undefined}
                             className="px-6 py-2 bg-secondary text-on-secondary font-semibold text-[14px] rounded-lg hover:bg-secondary/90 active:scale-[0.98] transition-all shadow-sm flex items-center gap-2 disabled:opacity-60 disabled:cursor-not-allowed">
                             {saving ? (
                                 <>
@@ -678,7 +789,8 @@ export default function ProductFormModal({ isOpen, onClose, onSave, product, cat
                 onCategoriesUpdated={handleCategoriesUpdated}
             />
 
-            {/* ── BarcodeScannerModal — z-350 para estar sobre todo lo demás ── */}
+            {/* ── BarcodeScannerModal — z-350 para estar sobre todo lo demás ──
+                Se cierra solo al detectar un código (ver BarcodeScannerModal). */}
             <BarcodeScannerModal
                 isOpen={scannerOpen}
                 onClose={() => {
@@ -705,6 +817,16 @@ function SectionLabel({ icon, label }) {
             <span className="text-[12px] font-semibold text-on-surface-variant uppercase tracking-wider">{label}</span>
             <div className="flex-1 h-px bg-outline-variant/40" />
         </div>
+    );
+}
+
+function KeyError({ message }) {
+    if (!message) return null;
+    return (
+        <p className="text-[11px] text-error flex items-start gap-1 leading-tight">
+            <span className="material-symbols-outlined text-[13px] shrink-0">error</span>
+            <span>{message}</span>
+        </p>
     );
 }
 

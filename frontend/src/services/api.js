@@ -86,6 +86,10 @@ export const inventoryService = {
     create: (body) => request('POST', '/products', body),
     update: (id, b) => request('PUT', `/products/${id}`, b),
     delete: (id) => request('DELETE', `/products/${id}`),
+    // Revisa si alguna clave ya existe en OTRO producto (sku o claves adicionales).
+    // Devuelve { conflicts: [{ key, productId, productName }] }
+    checkKeys: (keys, excludeId = null) =>
+        request('POST', '/products/check-keys', { keys, excludeId }),
     getAllAdjustments: (params) => request('GET', `/inventory/adjustments?${toQS(params)}`),
     getProductHistory: (productId) => request('GET', `/inventory/adjustments/${productId}`),
     createAdjustment: (body) => request('POST', '/inventory/adjust', body),
